@@ -3,10 +3,8 @@ import torch
 import math
 import torch.nn.functional as F
 import os
-import cv2
 import time
 import numpy as np
-from utils import tensor2img
 
 device = "cuda:3" if torch.cuda.is_available() else "cpu"
 
@@ -39,9 +37,29 @@ class GaussianDiffusion:
     def __init__(
             self,
             timesteps=2000,
-            beta_schedule='cosine'
+            beta_schedule='cosine',
+            *,
+            sampling_method='ddpm',
+            sampling_steps=None,
+            ddim_eta=0.0
     ):
+        if isinstance(timesteps, bool) or not isinstance(timesteps, int) or timesteps < 1:
+            raise ValueError('timesteps must be a positive integer')
         self.timesteps = timesteps
+        if sampling_method not in ('ddpm', 'ddim'):
+            raise ValueError("sampling_method must be 'ddpm' or 'ddim'")
+        if sampling_steps is None:
+            sampling_steps = timesteps
+        if (isinstance(sampling_steps, bool) or not isinstance(sampling_steps, int)
+                or not 1 <= sampling_steps <= timesteps):
+            raise ValueError('sampling_steps must be an integer between 1 and timesteps')
+        if sampling_method == 'ddpm' and sampling_steps != timesteps:
+            raise ValueError("DDPM requires sampling_steps == timesteps; use 'ddim' for fewer steps")
+        if not math.isfinite(ddim_eta) or not 0.0 <= ddim_eta <= 1.0:
+            raise ValueError('ddim_eta must be between 0 and 1')
+        self.sampling_method = sampling_method
+        self.sampling_steps = sampling_steps
+        self.ddim_eta = float(ddim_eta)
 
         if beta_schedule == 'linear':
             betas = linear_beta_schedule(timesteps)
@@ -76,7 +94,7 @@ class GaussianDiffusion:
     # Get the param of given timestep t
     def _extract(self, a, t, x_shape):
         batch_size = t.shape[0]
-        out = a.to(device).gather(0, t).float()
+        out = a.to(t.device).gather(0, t).float()
         out = out.reshape(batch_size, *((1,) * (len(x_shape) - 1)))
         return out
 
@@ -117,19 +135,24 @@ class GaussianDiffusion:
                 self._extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
         )
 
-    # Compute predicted mean and variance of p(x_{t-1} | x_t)
-    def p_mean_variance(self, model, sourceImg1, sourceImg2, x_t, t, concat_type, clip_denoised=True):
-        # Concatenation is performed in the channel dimension
+    def _predict_noise(self, model, sourceImg1, sourceImg2, x_t, t, concat_type):
         if concat_type == "ABX":
             input = torch.cat([sourceImg1, sourceImg2, x_t], dim=1)
-        if concat_type == "XAB":
+        elif concat_type == "XAB":
             input = torch.cat([x_t, sourceImg1, sourceImg2], dim=1)
-        if concat_type == "AXB":
+        elif concat_type == "AXB":
             input = torch.cat([sourceImg1, x_t, sourceImg2], dim=1)
+        else:
+            raise ValueError(f'unknown concat_type {concat_type}')
         pred_noise = model(input, t)
-        H = min(pred_noise.shape[2], x_t.shape[2])
-        W = min(pred_noise.shape[3], x_t.shape[3])
-        pred_noise = pred_noise[:,:,:H,:W]
+        pred_noise = pred_noise[:, :, :x_t.shape[2], :x_t.shape[3]]
+        if pred_noise.shape != x_t.shape:
+            raise ValueError(f'predicted noise shape {pred_noise.shape} does not match state {x_t.shape}')
+        return pred_noise
+
+    # Compute predicted mean and variance of p(x_{t-1} | x_t)
+    def p_mean_variance(self, model, sourceImg1, sourceImg2, x_t, t, concat_type, clip_denoised=True):
+        pred_noise = self._predict_noise(model, sourceImg1, sourceImg2, x_t, t, concat_type)
         # Get the predicted x_0: different from the algorithm2 in the paper
         x_recon = self.predict_start_from_noise(x_t, t, pred_noise)
         if clip_denoised:
@@ -156,14 +179,56 @@ class GaussianDiffusion:
         else:
             return model_mean
 
+    def ddim_time_pairs(self):
+        """Original training indices, followed by -1 for the clean endpoint."""
+        if self.sampling_steps == 1:
+            times = [self.timesteps - 1]
+        else:
+            times = torch.linspace(0, self.timesteps - 1, self.sampling_steps).round().long().tolist()
+            times.reverse()
+        return list(zip(times, times[1:] + [-1]))
+
+    @torch.no_grad()
+    def _ddim_sample_loop(self, model, sourceImg1, sourceImg2, imgs, concat_type, log_info):
+        alphas = self.alphas_cumprod.to(device=imgs.device, dtype=imgs.dtype)
+        for sampling_step, (time_index, next_index) in enumerate(self.ddim_time_pairs(), 1):
+            if log_info is not None:
+                print(f'[DDIM] {sampling_step}/{self.sampling_steps}    '
+                      f'[training timestep] {time_index} -> {next_index}')
+            t = torch.full((imgs.shape[0],), time_index, device=imgs.device, dtype=torch.long)
+            pred_noise = self._predict_noise(model, sourceImg1, sourceImg2, imgs, t, concat_type)
+            alpha_t = alphas[time_index]
+            x_start = (imgs - (1.0 - alpha_t).sqrt() * pred_noise) / alpha_t.sqrt()
+            x_start = x_start.clamp(-1.0, 1.0)
+            if next_index < 0:
+                imgs = x_start
+                continue
+            alpha_next = alphas[next_index]
+            sigma = self.ddim_eta * (
+                (1.0 - alpha_next) / (1.0 - alpha_t) * (1.0 - alpha_t / alpha_next)
+            ).clamp(min=0.0).sqrt()
+            direction = (1.0 - alpha_next - sigma.square()).clamp(min=0.0).sqrt()
+            imgs = alpha_next.sqrt() * x_start + direction * pred_noise
+            if self.ddim_eta > 0.0:
+                imgs = imgs + sigma * torch.randn_like(imgs)
+        return imgs
+
     # denoise: reverse diffusion
     @torch.no_grad()
-    def p_sample_loop(self, model, sourceImg1, sourceImg2, concat_type, add_noise, log_info):
+    def p_sample_loop(self, model, sourceImg1, sourceImg2, concat_type, add_noise, log_info,
+                      initial_noise=None):
+        if initial_noise is None:
+            imgs = torch.randn_like(sourceImg1)
+        else:
+            if (initial_noise.shape != sourceImg1.shape or initial_noise.device != sourceImg1.device
+                    or initial_noise.dtype != sourceImg1.dtype):
+                raise ValueError('initial_noise must match the source shape, device, and dtype')
+            imgs = initial_noise.clone()
+        if self.sampling_method == 'ddim':
+            return self._ddim_sample_loop(model, sourceImg1, sourceImg2, imgs, concat_type, log_info)
+
         step, valid_step_sum, num, generat_imgs_num = log_info
         log_step = 100
-
-        # Start from pure noise (for each example in the batch)
-        imgs = torch.randn(sourceImg1.shape, device=device)
 
         # reverse process
         for i in reversed(range(0, self.timesteps)):
@@ -173,7 +238,7 @@ class GaussianDiffusion:
                       f"[generate step] {num + 1}/{generat_imgs_num}    "
                       f"[reverse process] {i}/{self.timesteps}    "
                       f"[time] {now_time}")
-            t = torch.full((sourceImg1.shape[0],), i, device=device, dtype=torch.long)
+            t = torch.full((sourceImg1.shape[0],), i, device=imgs.device, dtype=torch.long)
             imgs = self.p_sample(model, sourceImg1, sourceImg2, imgs, t, concat_type, add_noise)
         return imgs
 
@@ -181,6 +246,9 @@ class GaussianDiffusion:
     @torch.no_grad()
     def sample(self, model, sourceImg1, sourceImg2, add_noise, concat_type, model_name, model_path,
                generat_imgs_num, step, timestr, valid_step_sum, dataset_name, img_cr, img_cb):
+        import cv2
+        from utils import tensor2img
+
         # , img_cr, img_cb
         extension_list = ["jpg", "tif", "png", "jpeg"]
         for num in range(generat_imgs_num):
@@ -230,6 +298,10 @@ class GaussianDiffusion:
                     valid_log = open(valid_log_path, "w")
                     valid_log.write(f"time: {timestr} \n")
                     valid_log.write(f"model_path: {model_path} \n")
+                    valid_log.write(f"training_timesteps: {self.timesteps}\n")
+                    valid_log.write(f"sampling_method: {self.sampling_method}\n")
+                    valid_log.write(f"sampling_steps: {self.sampling_steps}\n")
+                    valid_log.write(f"ddim_eta: {self.ddim_eta}\n")
 
                     # Save imgs
                     if generat_imgs_num == 1:

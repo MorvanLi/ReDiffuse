@@ -78,6 +78,5 @@ Run
 ```
 python main.py
 ```
-
 Testing results will be saved to the `./generate_imgs/` directory by default.
 

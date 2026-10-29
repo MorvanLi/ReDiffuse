@@ -2,7 +2,6 @@ import numpy as np
 from torchvision import transforms
 import os
 import torch
-from torch.utils.tensorboard.writer import SummaryWriter
 
 
 # 将tensor转换为img
@@ -19,6 +18,8 @@ def tensor2img(img):
 
 
 def tensorboard_writer(timestr):
+    from torch.utils.tensorboard.writer import SummaryWriter
+
     log_path = os.path.join('logs', timestr)
     if not os.path.exists(log_path):
         os.makedirs(log_path)

@@ -1,4 +1,5 @@
 
+import argparse
 import json
 import os
 import time
@@ -18,15 +19,22 @@ def get_model_name(model_path):
 
 
 # Inference use pretrain_model
-def valid(config_path, model_path, timestr):
+def valid(config_path, model_path, timestr, sampling_steps=None):
     with open(config_path, 'r', encoding='utf-8') as f:
         config = json.load(f)
 
-    # DDPM
+    # Keep the training noise schedule independent of inference step count.
     T = config["diffusion_model"]["T"]
     beta_schedule_type = config["diffusion_model"]["beta_schedule_type"]
     add_noise = config["diffusion_model"]["add_noise"]
-    diffusion = GaussianDiffusion(T, beta_schedule_type)
+    settings = config['diffusion_model']
+    sampling_method = settings.get('sampling_method', 'ddpm')
+    if sampling_steps is None:
+        sampling_steps = settings.get('sampling_steps', T)
+    ddim_eta = settings.get('ddim_eta', 0.0)
+    diffusion = GaussianDiffusion(T, beta_schedule_type, sampling_method=sampling_method,
+                                  sampling_steps=sampling_steps, ddim_eta=ddim_eta)
+    print(f'Sampling: {sampling_method}, steps={sampling_steps}, training T={T}, DDIM eta={ddim_eta}')
 
     # valid dataset
     valid_datasePath = config["dataset"]["valid"]["path"]
@@ -103,9 +111,13 @@ def valid(config_path, model_path, timestr):
 
 
 if __name__ == '__main__':
-    model_path = "weights/model.pt"
+    parser = argparse.ArgumentParser(description='Generate fused images with DDPM or DDIM sampling')
+    parser.add_argument('--config', default='config.json')
+    parser.add_argument('--model-path', default='weights/model.pt')
+    parser.add_argument('--sampling-steps', type=int, default=None,
+                        help='Override DDIM inference steps while preserving the training schedule')
+    args = parser.parse_args()
     timestr = time.strftime('%Y%m%d_%H%M%S')
     print(f"time: {timestr}")
-    config_path = "config.json"
-    valid(config_path, model_path, timestr)
+    valid(args.config, args.model_path, timestr, sampling_steps=args.sampling_steps)
     print("End of valid")

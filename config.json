@@ -1,10 +1,10 @@
 {
   "name": "ReDiffuse",
   "hyperParameter": {
-      "epochs": 10000,
+      "epochs": 3500,
       "start_epoch": 0,
       "loss_step": 2,
-      "save_model_epoch_step": 1000
+      "save_model_epoch_step": 100
   },
   "dataset": {
       "train": {"path": "Dataset/Multi-Focus-Images/train/Real-MFF/",
@@ -30,6 +30,9 @@
   },
   "diffusion_model": {
        "T": 2000,
+       "sampling_method": "ddim",
+       "sampling_steps": 50,
+       "ddim_eta": 0.0,
        "beta_schedule_type": "cosine",
        "add_noise": false,
        "loss_scale": 128
